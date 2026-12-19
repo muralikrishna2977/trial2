@@ -53,6 +53,7 @@ export default function createGroupRoutes(db, io, hashMap) {
           fileType: 1,
           fileName: 1,
           replyTo: 1,
+          deleted: 1,
         },
       },
     ]).toArray();
@@ -189,6 +190,34 @@ export default function createGroupRoutes(db, io, hashMap) {
     if (memberSocket) memberSocket.join(groupid);
 
     res.status(200).json({ history: await fetchGroupHistory({ groupid }) });
+  }));
+
+  // Only the sender can delete their message (matched on sender_id = req.userId).
+  router.post("/deletegroupmessage", membersOnly("groupid", async (req, res) => {
+    const { groupid, time } = req.body;
+    if (typeof time !== "string" || !time) {
+      return res.status(400).json({ message: "Invalid request parameters" });
+    }
+
+    const result = await db.collection("groupmessages").updateOne(
+      { groupid, sender_id: req.userId, sent_time: time },
+      {
+        $set: { deleted: true, message: "", fileUrl: null, fileType: null, fileName: "" },
+        $unset: { replyTo: "" },
+      }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ message: "Message not found" });
+    }
+
+    // Replies that quoted this message should no longer show its content.
+    await db.collection("groupmessages").updateMany(
+      { groupid, "replyTo.senderId": req.userId, "replyTo.time": time },
+      { $set: { "replyTo.deleted": true, "replyTo.text": "" }, $unset: { "replyTo.fileType": "" } }
+    );
+
+    io.to(groupid).emit("group-message-deleted", { roomId: groupid, senderid: req.userId, time });
+    res.status(200).json({ message: "Message deleted" });
   }));
 
   router.post("/fetchhistoryforgroup", membersOnly("groupid", async (req, res) => {

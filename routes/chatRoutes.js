@@ -60,6 +60,45 @@ export default function createChatRoutes(db, io, hashMap) {
     }
   });
 
+  // Only the sender can delete a message: it is matched on senderid = req.userId.
+  // The content is wiped and a "deleted" marker kept, so both sides show a placeholder.
+  router.post("/deletemessage", async (req, res) => {
+    const { reciverid, time } = req.body;
+    if (typeof reciverid !== "string" || !reciverid || typeof time !== "string" || !time) {
+      return res.status(400).json({ message: "Invalid request parameters" });
+    }
+
+    try {
+      const chatId = chatIdFor(req.userId, reciverid);
+      const result = await db.collection("messages").updateOne(
+        { chatId, senderid: req.userId, time },
+        {
+          $set: { deleted: true, sendmessage: "", fileUrl: null, fileType: null, fileName: "" },
+          $unset: { replyTo: "" },
+        }
+      );
+      if (result.matchedCount === 0) {
+        return res.status(404).json({ message: "Message not found" });
+      }
+
+      // Replies that quoted this message should no longer show its content.
+      await db.collection("messages").updateMany(
+        { chatId, "replyTo.senderId": req.userId, "replyTo.time": time },
+        { $set: { "replyTo.deleted": true, "replyTo.text": "" }, $unset: { "replyTo.fileType": "" } }
+      );
+
+      const receiverSocketId = hashMap.get(reciverid);
+      if (receiverSocketId) {
+        io.to(receiverSocketId).emit("message-deleted", { senderid: req.userId, time });
+      }
+
+      res.status(200).json({ message: "Message deleted" });
+    } catch (err) {
+      console.error("Database error:", err);
+      res.status(500).json({ message: "Server error" });
+    }
+  });
+
   router.post("/gethistoryinitial", async (req, res) => {
     const { reciverid } = req.body;
     if (typeof reciverid !== "string" || !reciverid) {
