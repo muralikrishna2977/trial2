@@ -14,6 +14,30 @@ export default function createGroupRoutes(db, io, hashMap) {
     return Boolean(doc);
   }
 
+  // The admin is the creator; groups created before created_by existed (or whose
+  // creator left without anyone taking over) fall back to the longest-standing member.
+  async function groupAdminId(groupid, group) {
+    if (group?.created_by && (await isMember(groupid, group.created_by))) return group.created_by;
+    const first = await db.collection("group_members")
+      .find({ group_id: groupid })
+      .sort({ _id: 1 })
+      .limit(1)
+      .next();
+    return first?.user_id ?? null;
+  }
+
+  // Removes a group, its members and its messages, and tells every member's client.
+  async function deleteGroup(groupid, name, memberIds) {
+    await db.collection("groups").deleteOne({ _id: new ObjectId(groupid) });
+    await db.collection("group_members").deleteMany({ group_id: groupid });
+    await db.collection("groupmessages").deleteMany({ groupid });
+    io.in(groupid).socketsLeave(groupid);
+    memberIds.forEach((memberId) => {
+      const socketId = hashMap.get(memberId);
+      if (socketId) io.to(socketId).emit("group-deleted", { groupid, name });
+    });
+  }
+
   // Wraps a handler so it only runs for members of the group named by `field` in the body.
   const membersOnly = (field, handler) => async (req, res) => {
     try {
@@ -104,11 +128,15 @@ export default function createGroupRoutes(db, io, hashMap) {
   }));
 
   router.post("/fetchGroupInfo", membersOnly("clickedGroupid", async (req, res) => {
-    const result = await db.collection("groups").findOne(
-      { _id: new ObjectId(req.body.clickedGroupid) },
-      { projection: { created_at: 1, _id: 0 } }
+    const groupid = req.body.clickedGroupid;
+    const group = await db.collection("groups").findOne(
+      { _id: new ObjectId(groupid) },
+      { projection: { created_at: 1, created_by: 1, _id: 0 } }
     );
-    res.status(201).json({ groupinfo: result });
+    const adminId = await groupAdminId(groupid, group);
+    res.status(201).json({
+      groupinfo: { created_at: group?.created_at ?? null, isAdmin: adminId === req.userId },
+    });
   }));
 
   router.post("/addmemberstogroup", membersOnly("groupid", async (req, res) => {
@@ -218,6 +246,52 @@ export default function createGroupRoutes(db, io, hashMap) {
 
     io.to(groupid).emit("group-message-deleted", { roomId: groupid, senderid: req.userId, time });
     res.status(200).json({ message: "Message deleted" });
+  }));
+
+  // Any member can exit. If the admin exits, the longest-standing member takes over;
+  // if nobody is left, the group is deleted.
+  router.post("/leavegroup", membersOnly("groupid", async (req, res) => {
+    const { groupid } = req.body;
+    const group = await db.collection("groups").findOne({ _id: new ObjectId(groupid) });
+    const adminId = await groupAdminId(groupid, group);
+
+    await db.collection("group_members").deleteOne({ group_id: groupid, user_id: req.userId });
+
+    const socketId = hashMap.get(req.userId);
+    const memberSocket = socketId && io.sockets.sockets.get(socketId);
+    if (memberSocket) memberSocket.leave(groupid);
+
+    const next = await db.collection("group_members")
+      .find({ group_id: groupid })
+      .sort({ _id: 1 })
+      .limit(1)
+      .next();
+    if (!next) {
+      await deleteGroup(groupid, group?.name, []);
+    } else if (adminId === req.userId) {
+      await db.collection("groups").updateOne(
+        { _id: new ObjectId(groupid) },
+        { $set: { created_by: next.user_id } }
+      );
+    }
+    res.status(200).json({ message: "You left the group" });
+  }));
+
+  // Only the admin can delete the group, for everyone.
+  router.post("/deletegroup", membersOnly("groupid", async (req, res) => {
+    const { groupid } = req.body;
+    const group = await db.collection("groups").findOne({ _id: new ObjectId(groupid) });
+    if ((await groupAdminId(groupid, group)) !== req.userId) {
+      return res.status(403).json({ message: "Only the group admin can delete this group" });
+    }
+
+    const members = await db.collection("group_members")
+      .find({ group_id: groupid }, { projection: { user_id: 1 } })
+      .toArray();
+    // The admin's own client already knows; notify everyone else.
+    const others = members.map((m) => m.user_id).filter((id) => id !== req.userId);
+    await deleteGroup(groupid, group?.name, others);
+    res.status(200).json({ message: "Group deleted" });
   }));
 
   router.post("/fetchhistoryforgroup", membersOnly("groupid", async (req, res) => {
